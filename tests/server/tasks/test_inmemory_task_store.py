@@ -13,7 +13,12 @@ from a2a.server.tasks import InMemoryTaskStore
 from a2a.types.a2a_pb2 import ListTasksRequest, Task, TaskState, TaskStatus
 from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
 from a2a.utils.errors import InvalidParamsError
-from a2a.utils.task import decode_list_tasks_cursor
+from a2a.utils.task import (
+    ListTasksCursor,
+    decode_list_tasks_cursor,
+    encode_list_tasks_cursor,
+    encode_page_token,
+)
 
 
 class SampleUser(User):
@@ -630,3 +635,342 @@ def test_concurrent_first_owner_saves_keep_both_tasks() -> None:
     assert {task.id for task in page.tasks} == {'task-a', 'task-b'}
     assert asyncio.run(store.get('task-a', context)) is not None
     assert asyncio.run(store.get('task-b', context)) is not None
+
+
+def _make_timestamped_task(
+    task_id: str,
+    context_id: str,
+    state: TaskState,
+    offset_seconds: int | None,
+) -> Task:
+    task = Task(
+        id=task_id,
+        context_id=context_id,
+        status=TaskStatus(state=state),
+    )
+    if offset_seconds is not None:
+        task.status.timestamp.FromDatetime(
+            datetime(2026, 1, 1, tzinfo=timezone.utc)
+            + timedelta(seconds=offset_seconds)
+        )
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('use_copying', [True, False])
+async def test_indexed_multi_chunk_pagination_and_status_walk(
+    use_copying: bool,
+) -> None:
+    """Exercises multi-chunk splitting, dense/homogeneous status walks, and cursors."""
+    store = InMemoryTaskStore(use_copying=use_copying)
+    # 600 tasks spans multiple 256-item chunks and exceeds the status sort budget.
+    total = 600
+    for i in range(total):
+        state = (
+            TaskState.TASK_STATE_COMPLETED
+            if i < 400
+            else TaskState.TASK_STATE_WORKING
+            if i < 560
+            else TaskState.TASK_STATE_FAILED
+        )
+        await store.save(
+            _make_timestamped_task(
+                task_id=f'task-{i:04d}',
+                context_id=f'ctx-{i % 25:02d}',
+                state=state,
+                offset_seconds=i,
+            ),
+            TEST_CONTEXT,
+        )
+
+    # Full descending drain across multiple chunks without filters.
+    seen_all: list[str] = []
+    token = ''
+    while True:
+        resp = await store.list(
+            ListTasksRequest(page_size=37, page_token=token), TEST_CONTEXT
+        )
+        assert resp.total_size == total
+        seen_all.extend(t.id for t in resp.tasks)
+        if not resp.next_page_token:
+            break
+        token = resp.next_page_token
+    assert seen_all == [f'task-{i:04d}' for i in range(total - 1, -1, -1)]
+
+    # Dense status walk (400 COMPLETED across mixed and homogeneous chunks).
+    seen_completed: list[str] = []
+    token = ''
+    while True:
+        resp = await store.list(
+            ListTasksRequest(
+                status=TaskState.TASK_STATE_COMPLETED,
+                page_size=43,
+                page_token=token,
+            ),
+            TEST_CONTEXT,
+        )
+        assert resp.total_size == 400
+        seen_completed.extend(t.id for t in resp.tasks)
+        if not resp.next_page_token:
+            break
+        token = resp.next_page_token
+    assert seen_completed == [f'task-{i:04d}' for i in range(399, -1, -1)]
+
+    # Pure homogeneous status walk (all COMPLETED) across chunk boundaries.
+    homo_store = InMemoryTaskStore(use_copying=use_copying)
+    for i in range(520):
+        await homo_store.save(
+            _make_timestamped_task(
+                task_id=f'homo-{i:04d}',
+                context_id='ctx-homo',
+                state=TaskState.TASK_STATE_COMPLETED,
+                offset_seconds=i * 2,
+            ),
+            TEST_CONTEXT,
+        )
+    seen_homo: list[str] = []
+    token = ''
+    while True:
+        resp = await homo_store.list(
+            ListTasksRequest(
+                status=TaskState.TASK_STATE_COMPLETED,
+                page_size=53,
+                page_token=token,
+            ),
+            TEST_CONTEXT,
+        )
+        assert resp.total_size == 520
+        seen_homo.extend(t.id for t in resp.tasks)
+        if not resp.next_page_token:
+            break
+        token = resp.next_page_token
+    assert seen_homo == [f'homo-{i:04d}' for i in range(519, -1, -1)]
+
+    # Page token strictly newer than all stored tasks resumes from the first remaining task.
+    future_ns = int(
+        (
+            datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=1000)
+        ).timestamp()
+        * 1_000_000_000
+    )
+    future_token = encode_list_tasks_cursor(
+        ListTasksCursor(task_id='task-future', timestamp_ns=future_ns)
+    )
+    future_resp = await store.list(
+        ListTasksRequest(
+            status=TaskState.TASK_STATE_COMPLETED,
+            page_size=10,
+            page_token=future_token,
+        ),
+        TEST_CONTEXT,
+    )
+    assert [t.id for t in future_resp.tasks] == [
+        f'task-{i:04d}' for i in range(399, 389, -1)
+    ]
+    assert future_resp.total_size == 400
+
+    # Page token strictly older than all stored tasks returns empty page with total_size preserved.
+    past_ns = int(
+        (datetime(2025, 12, 31, tzinfo=timezone.utc)).timestamp()
+        * 1_000_000_000
+    )
+    past_token = encode_list_tasks_cursor(
+        ListTasksCursor(task_id='task-past', timestamp_ns=past_ns)
+    )
+    past_resp = await store.list(
+        ListTasksRequest(
+            status=TaskState.TASK_STATE_COMPLETED,
+            page_size=10,
+            page_token=past_token,
+        ),
+        TEST_CONTEXT,
+    )
+    assert not past_resp.tasks
+    assert past_resp.total_size == 400
+    assert not past_resp.next_page_token
+
+
+@pytest.mark.asyncio
+async def test_indexed_status_walk_timestamp_and_legacy_tokens() -> None:
+    """Verifies status_timestamp_after + status filters with modern and legacy tokens."""
+    store = InMemoryTaskStore(use_copying=False)
+    cutoff = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=100)
+    for i in range(150):
+        await store.save(
+            _make_timestamped_task(
+                task_id=f'comp-{i:03d}',
+                context_id=f'ctx-{i % 5}',
+                state=TaskState.TASK_STATE_COMPLETED,
+                offset_seconds=i,
+            ),
+            TEST_CONTEXT,
+        )
+    # Add a task below the cutoff with a different status.
+    await store.save(
+        _make_timestamped_task(
+            task_id='below-000',
+            context_id='ctx-0',
+            state=TaskState.TASK_STATE_FAILED,
+            offset_seconds=10,
+        ),
+        TEST_CONTEXT,
+    )
+
+    # Dense status + timestamp_after pagination (50 tasks: comp-149..comp-100).
+    seen: list[str] = []
+    token = ''
+    while True:
+        resp = await store.list(
+            ListTasksRequest(
+                status=TaskState.TASK_STATE_COMPLETED,
+                status_timestamp_after=cutoff,
+                page_size=15,
+                page_token=token,
+            ),
+            TEST_CONTEXT,
+        )
+        assert resp.total_size == 50
+        seen.extend(t.id for t in resp.tasks)
+        if not resp.next_page_token:
+            break
+        token = resp.next_page_token
+    assert seen == [f'comp-{i:03d}' for i in range(149, 99, -1)]
+
+    # Legacy token for a matching task inside the timestamp window succeeds.
+    legacy_resp = await store.list(
+        ListTasksRequest(
+            status=TaskState.TASK_STATE_COMPLETED,
+            status_timestamp_after=cutoff,
+            page_size=5,
+            page_token=encode_page_token('comp-110'),
+        ),
+        TEST_CONTEXT,
+    )
+    assert [t.id for t in legacy_resp.tasks] == [
+        'comp-110',
+        'comp-109',
+        'comp-108',
+        'comp-107',
+        'comp-106',
+    ]
+
+    # Legacy token for a task with a different status raises InvalidParamsError.
+    with pytest.raises(InvalidParamsError):
+        await store.list(
+            ListTasksRequest(
+                status=TaskState.TASK_STATE_COMPLETED,
+                status_timestamp_after=cutoff,
+                page_size=5,
+                page_token=encode_page_token('below-000'),
+            ),
+            TEST_CONTEXT,
+        )
+
+    # Legacy token for a task below the timestamp threshold raises InvalidParamsError.
+    with pytest.raises(InvalidParamsError):
+        await store.list(
+            ListTasksRequest(
+                status=TaskState.TASK_STATE_COMPLETED,
+                status_timestamp_after=cutoff,
+                page_size=5,
+                page_token=encode_page_token('comp-050'),
+            ),
+            TEST_CONTEXT,
+        )
+
+    # Legacy token when filtered result set is empty raises InvalidParamsError.
+    empty_cutoff = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(InvalidParamsError):
+        await store.list(
+            ListTasksRequest(
+                status_timestamp_after=empty_cutoff,
+                page_token=encode_page_token('comp-149'),
+            ),
+            TEST_CONTEXT,
+        )
+    with pytest.raises(InvalidParamsError):
+        await store.list(
+            ListTasksRequest(
+                status=TaskState.TASK_STATE_COMPLETED,
+                status_timestamp_after=empty_cutoff,
+                page_token=encode_page_token('comp-149'),
+            ),
+            TEST_CONTEXT,
+        )
+
+
+@pytest.mark.asyncio
+async def test_indexed_in_place_updates_chunk_drain_and_list_copy_isolation() -> (
+    None
+):
+    """Verifies in-place context/state updates, timestamp moves, full drain, and list copying."""
+    store = InMemoryTaskStore(use_copying=True)
+
+    # Save across multiple chunks, then update in-place (same timestamp) and across timestamps.
+    t1 = _make_timestamped_task(
+        't-1', 'ctx-a', TaskState.TASK_STATE_WORKING, 100
+    )
+    t2 = _make_timestamped_task(
+        't-2', 'ctx-a', TaskState.TASK_STATE_WORKING, 100
+    )
+    await store.save(t1, TEST_CONTEXT)
+    await store.save(t2, TEST_CONTEXT)
+
+    # Mutate caller's object after save — store copy must remain isolated.
+    t1.status.state = TaskState.TASK_STATE_FAILED
+    listed = await store.list(ListTasksRequest(), TEST_CONTEXT)
+    assert {t.id: t.status.state for t in listed.tasks} == {
+        't-1': TaskState.TASK_STATE_WORKING,
+        't-2': TaskState.TASK_STATE_WORKING,
+    }
+
+    # Mutate returned task from list() — store copy must remain isolated.
+    listed.tasks[0].context_id = 'ctx-mutated'
+    relisted = await store.list(ListTasksRequest(), TEST_CONTEXT)
+    assert all(t.context_id == 'ctx-a' for t in relisted.tasks)
+
+    # In-place update (same timestamp): change both state and context_id.
+    t1_updated = _make_timestamped_task(
+        't-1', 'ctx-b', TaskState.TASK_STATE_COMPLETED, 100
+    )
+    await store.save(t1_updated, TEST_CONTEXT)
+    assert (
+        await store.list(ListTasksRequest(context_id='ctx-a'), TEST_CONTEXT)
+    ).total_size == 1
+    ctx_b_resp = await store.list(
+        ListTasksRequest(
+            context_id='ctx-b', status=TaskState.TASK_STATE_COMPLETED
+        ),
+        TEST_CONTEXT,
+    )
+    assert [t.id for t in ctx_b_resp.tasks] == ['t-1']
+    assert (
+        await store.list(
+            ListTasksRequest(
+                context_id='ctx-b', status=TaskState.TASK_STATE_WORKING
+            ),
+            TEST_CONTEXT,
+        )
+    ).total_size == 0
+
+    # Cross-timestamp update moves the task in sorted order.
+    t1_moved = _make_timestamped_task(
+        't-1', 'ctx-b', TaskState.TASK_STATE_COMPLETED, 200
+    )
+    await store.save(t1_moved, TEST_CONTEXT)
+    ordered = await store.list(ListTasksRequest(), TEST_CONTEXT)
+    assert [t.id for t in ordered.tasks] == ['t-1', 't-2']
+
+    # Drain all tasks to empty and re-insert to verify empty chunk cleanup.
+    await store.delete('t-1', TEST_CONTEXT)
+    await store.delete('t-2', TEST_CONTEXT)
+    empty_resp = await store.list(ListTasksRequest(), TEST_CONTEXT)
+    assert empty_resp.total_size == 0
+    assert not empty_resp.tasks
+
+    t3 = _make_timestamped_task(
+        't-3', 'ctx-c', TaskState.TASK_STATE_SUBMITTED, 50
+    )
+    await store.save(t3, TEST_CONTEXT)
+    refilled = await store.list(ListTasksRequest(), TEST_CONTEXT)
+    assert [t.id for t in refilled.tasks] == ['t-3']
